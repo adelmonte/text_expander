@@ -299,8 +299,16 @@ fn pick_virtual(names: &[String]) -> Option<usize> {
 // since it replays every real keystroke. Off by default: output-only virtual devices such as
 // ydotoold's also match the name, and preferring one of those means reading a device that never
 // emits the user's typing.
-fn scan_keyboards(virtual_only: bool, keyboards: &mut Vec<Keyboard>) {
+//
+// `set_aside` remembers the real keyboards `virtual_only` dropped, so the next rescan doesn't open
+// and drop them again. It is forgotten once nothing is tracked, which is how the real keyboards come
+// back when the remapper goes away.
+fn scan_keyboards(virtual_only: bool, keyboards: &mut Vec<Keyboard>, set_aside: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir("/dev/input") else { return };
+
+    if keyboards.is_empty() {
+        set_aside.clear();
+    }
 
     let mut found = 0;
 
@@ -308,6 +316,7 @@ fn scan_keyboards(virtual_only: bool, keyboards: &mut Vec<Keyboard>) {
         let path = entry.path();
         if !path.to_string_lossy().contains("event") { continue }
         if keyboards.iter().any(|k| k.path == path) { continue }
+        if set_aside.contains(&path) { continue }
 
         let Ok(device) = Device::open(&path) else { continue };
 
@@ -336,8 +345,8 @@ fn scan_keyboards(virtual_only: bool, keyboards: &mut Vec<Keyboard>) {
             if keyboards.len() > 1 {
                 eprintln!("Using virtual keyboard only (--virtual-only): {}", names[i]);
             }
-            keyboards.drain(i + 1..);
-            keyboards.drain(..i);
+            set_aside.extend(keyboards.drain(i + 1..).map(|k| k.path));
+            set_aside.extend(keyboards.drain(..i).map(|k| k.path));
         }
         None => {
             eprintln!("Warning: --virtual-only given but no virtual keyboard found, using all keyboards");
@@ -539,7 +548,8 @@ fn main() {
     };
 
     let mut keyboards = Vec::new();
-    scan_keyboards(virtual_only, &mut keyboards);
+    let mut set_aside = Vec::new();
+    scan_keyboards(virtual_only, &mut keyboards, &mut set_aside);
     if keyboards.is_empty() {
         eprintln!("No keyboards found. Need read access to /dev/input/* (join the 'input' group)");
         process::exit(1);
@@ -588,7 +598,7 @@ fn main() {
         // means reading back our own injected keystrokes; the post-expansion drain below and
         // --virtual-only guard against that.
         if removed || last_scan.elapsed() >= RESCAN_INTERVAL {
-            scan_keyboards(virtual_only, &mut keyboards);
+            scan_keyboards(virtual_only, &mut keyboards, &mut set_aside);
             last_scan = Instant::now();
 
             if keyboards.is_empty() {
