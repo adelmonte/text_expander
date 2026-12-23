@@ -3,9 +3,10 @@ use serde::Deserialize;
 use std::{
     collections::HashMap,
     env,
+    ffi::CString,
     fs,
     io::ErrorKind,
-    os::unix::io::AsRawFd,
+    os::fd::{AsRawFd, FromRawFd, OwnedFd},
     path::PathBuf,
     process,
     sync::atomic::{AtomicBool, Ordering},
@@ -354,6 +355,28 @@ fn scan_keyboards(virtual_only: bool, keyboards: &mut Vec<Keyboard>, set_aside: 
     }
 }
 
+// Says when something in `dir` appears, disappears or changes permissions (udev opens a new device
+// up only after creating it). None if the kernel refuses, e.g. out of inotify instances.
+fn watch_dir(dir: &str) -> Option<OwnedFd> {
+    let dir = CString::new(dir).ok()?;
+    let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+    if fd < 0 { return None }
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let mask = libc::IN_CREATE | libc::IN_MOVED_TO | libc::IN_DELETE | libc::IN_ATTRIB;
+    let wd = unsafe { libc::inotify_add_watch(fd.as_raw_fd(), dir.as_ptr(), mask) };
+    (wd >= 0).then_some(fd)
+}
+
+// Empties a `watch_dir` descriptor. Returns whether there was anything in it.
+fn drain_watch(fd: &OwnedFd) -> bool {
+    let mut buf = [0u8; 4096];
+    let mut any = false;
+    while unsafe { libc::read(fd.as_raw_fd(), buf.as_mut_ptr() as *mut _, buf.len()) } > 0 {
+        any = true;
+    }
+    any
+}
+
 fn get_wayland_env() -> Vec<(String, String)> {
     let mut env_vars = Vec::new();
     let real_uid = env::var("SUDO_UID").unwrap_or_default();
@@ -547,6 +570,10 @@ fn main() {
         process::exit(1);
     };
 
+    // The kernel says when devices come and go, so an idle process sleeps until a key is pressed.
+    // Started before the first scan, so nothing that appears in between is missed.
+    let watch = watch_dir("/dev/input");
+
     let mut keyboards = Vec::new();
     let mut set_aside = Vec::new();
     scan_keyboards(virtual_only, &mut keyboards, &mut set_aside);
@@ -564,8 +591,8 @@ fn main() {
 
     let mut expander = TextExpander::new(configs.triggers, decoder, debug_keys);
 
-    // Long enough that the idle cost is one read_dir per second, short enough that a replugged
-    // keyboard starts working before the user notices.
+    // Without a watch, look every so often: long enough that the idle cost is one scan per second, short
+    // enough that a replugged keyboard starts working before the user notices.
     const RESCAN_INTERVAL: Duration = Duration::from_secs(1);
     let mut last_scan = Instant::now();
     let mut waiting_logged = false;
@@ -574,11 +601,23 @@ fn main() {
         let mut pollfds: Vec<libc::pollfd> = keyboards.iter()
             .map(|k| libc::pollfd { fd: k.device.as_raw_fd(), events: libc::POLLIN, revents: 0 })
             .collect();
+        let timeout = match &watch {
+            Some(w) => {
+                pollfds.push(libc::pollfd { fd: w.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+                -1
+            }
+            None => RESCAN_INTERVAL.as_millis() as _,
+        };
 
-        // With no keyboards left this is just a sleep until the next rescan.
-        if unsafe { libc::poll(pollfds.as_mut_ptr(), pollfds.len() as _, RESCAN_INTERVAL.as_millis() as _) } < 0 {
+        // With no keyboards left this is just a sleep until a rescan is due.
+        if unsafe { libc::poll(pollfds.as_mut_ptr(), pollfds.len() as _, timeout) } < 0 {
             continue;
         }
+        let watch_ready = pollfds.drain(keyboards.len()..).any(|p| p.revents != 0);
+        let devices_changed = match &watch {
+            Some(w) => watch_ready && drain_watch(w),
+            None => last_scan.elapsed() >= RESCAN_INTERVAL,
+        };
 
         let polled_paths: Vec<PathBuf> = keyboards.iter().map(|k| k.path.clone()).collect();
         let mut removed = false;
@@ -592,12 +631,12 @@ fn main() {
             }
         }
 
-        // Rescan on a timer rather than on poll timeout: under autorepeat poll may never time out,
-        // and a keyboard plugged in mid-typing should not have to wait for an idle gap. This also
-        // adopts virtual devices created after startup (a late `ydotoold`), which in the default mode
+        // Without a watch, rescan on a timer rather than on poll timeout: under autorepeat poll may
+        // never time out, and a keyboard plugged in mid-typing should not have to wait for an idle gap.
+        // This also adopts virtual devices created after startup (a late `ydotoold`), which in the default mode
         // means reading back our own injected keystrokes; the post-expansion drain below and
         // --virtual-only guard against that.
-        if removed || last_scan.elapsed() >= RESCAN_INTERVAL {
+        if removed || devices_changed {
             scan_keyboards(virtual_only, &mut keyboards, &mut set_aside);
             last_scan = Instant::now();
 
@@ -789,6 +828,26 @@ mod tests {
 
     fn names(names: &[&str]) -> Vec<String> {
         names.iter().map(|n| (*n).into()).collect()
+    }
+
+    #[test]
+    fn watch_reports_new_changed_and_removed_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = env::temp_dir().join(format!("text_expander-watch-{}", process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let watch = watch_dir(dir.to_str().unwrap()).unwrap();
+        let file = dir.join("event0");
+        assert!(!drain_watch(&watch));
+        fs::write(&file, "").unwrap();
+        assert!(drain_watch(&watch));
+        fs::File::open(&file).unwrap();
+        assert!(!drain_watch(&watch), "opening a device must not cause a rescan");
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(drain_watch(&watch));
+        fs::remove_file(&file).unwrap();
+        assert!(drain_watch(&watch));
+        fs::remove_dir(&dir).unwrap();
+        assert!(watch_dir("/nonexistent").is_none());
     }
 
     #[test]
