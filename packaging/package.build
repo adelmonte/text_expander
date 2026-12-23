@@ -10,7 +10,7 @@ depends=('wtype' 'libxkbcommon' 'gcc-libs' 'glibc')
 makedepends=('cargo')
 optdepends=('wl-clipboard: clipboard variables')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('SKIP')
+sha256sums=('e723bbb384bf59b10c342b758fe213d37312b0a370465bb8b3b6118124a22006')
 options=('!lto')
 
 prepare() {
