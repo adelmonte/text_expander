@@ -1,2 +1,5 @@
 /target
 Releases/
+/packaging/src
+/packaging/pkg
+/packaging/*.tar.*
